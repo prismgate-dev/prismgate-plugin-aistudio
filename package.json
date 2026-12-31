@@ -1,0 +1,24 @@
+{
+  "name": "@prismgate/plugin-aistudio",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "files": [
+    "prism-plugin.json",
+    "README.md",
+    "CHANGELOG.md",
+    "icon.svg",
+    "index.mjs",
+    "waa-bridge.mjs",
+    "chrome-driver.mjs"
+  ],
+  "prismGate": {
+    "manifest": "./prism-plugin.json",
+    "entry": "./index.mjs"
+  },
+  "type": "module",
+  "main": "./index.mjs",
+  "author": "prismgate-dev",
+  "repository": "https://github.com/prismgate-dev/prismgate-plugin-aistudio",
+  "description": "Google AI Studio web subscription & API Key plugin for PrismGate"
+}
