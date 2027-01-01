@@ -18,6 +18,73 @@ import {
  */
 const WEB_URL = 'https://aistudio.google.com/';
 const DEFAULT_API_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+const ACCOUNT_KEY = 'ext-accounts/aistudio';
+const DEVELOPER_PATHS = {
+  chat: 'chat/completions', generate: 'images/generations', image: 'images/tasks',
+  video: 'videos', audio: 'audio/tasks', transcribe: 'audio/transcriptions',
+};
+
+function studioConfig(ctx) {
+  return ctx.store?.read?.('plugin-config/aistudio') || {};
+}
+
+function developerAccount(account) {
+  return account.mode === 'api-key' || Boolean(account.apiKey);
+}
+
+function requestVoice(body, cfg) {
+  return String(body?.voice || '').trim() || String(cfg.defaultVoice || '').trim() || 'Kore';
+}
+
+async function executeDeveloper(ctx, { kind, model, body, task, remote }, endpoint, cfg) {
+  const speech = kind === 'speech';
+  const path = Object.hasOwn(DEVELOPER_PATHS, kind) ? DEVELOPER_PATHS[kind] : undefined;
+  if (!speech && !path) return { status: 400, body: { error: 'AI Studio 开发者 API 暂不支持此请求类型' } };
+  const input = String(body?.input || body?.prompt || '').trim();
+  if (speech && !input) return { status: 400, body: { error: '请提供输入内容' } };
+  const modelName = String(model || '').replace(/^models\//, '');
+  const url = speech
+    ? `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`
+    : `${DEFAULT_API_URL}/${path}${task ? '/' + encodeURIComponent(remote) : ''}`;
+  const payload = speech ? {
+    contents: [{ parts: [{ text: input }] }],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: requestVoice(body, cfg) } } },
+    },
+  } : { ...body, model };
+  const response = await fetch(url, {
+    method: task ? 'GET' : 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(speech ? { 'x-goog-api-key': endpoint.apiKey } : { Authorization: 'Bearer ' + endpoint.apiKey }),
+    },
+    body: task ? undefined : JSON.stringify(payload),
+    redirect: 'error',
+    signal: ctx.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000),
+  });
+  if (!response.ok) {
+    const retryAfter = response.headers.get('retry-after');
+    return { status: response.status, ...(retryAfter && { headers: { 'retry-after': retryAfter } }),
+      body: { error: 'AI Studio 开发者 API 返回 HTTP ' + response.status } };
+  }
+  if (speech) {
+    try {
+      return decodeStudio(await response.text(), 'speech');
+    } catch {
+      return { status: 502, body: { error: 'AI Studio 开发者 API 未返回可用音频' } };
+    }
+  }
+  if (body?.stream && response.headers.get('content-type')?.includes('text/event-stream')) {
+    const decoder = new TextDecoder();
+    const chunks = [];
+    for await (const bytes of response.body) chunks.push(decoder.decode(bytes, { stream: true }));
+    chunks.push(decoder.decode());
+    return { status: response.status, chunks };
+  }
+  return { status: response.status, body: await response.json() };
+}
+
 const RPC_BASE = 'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService';
 
 // 解析 MakerSuite 的模型行，不能把描述、示例中的另一个模型名当作授权记录。
@@ -673,7 +740,7 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
     return (await resolveHomeMeta(ctx, profileId, account, force)).apiKey;
   }
 
-  return webProvider({
+  const base = webProvider({
     id: 'aistudio',
     googleIdentity: true,
     externalBrowserAuth: true,
@@ -735,6 +802,11 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
       return (await this.readCatalog(ctx, account)).models;
     },
     async execute(ctx, { kind, model, body, account, profileId }) {
+      const cfg = studioConfig(ctx);
+      if (cfg.defaultChannel === 'api-key') {
+        return { status: 403, body: { error: '当前仅启用 AI Studio 开发者 API Key 通道' } };
+      }
+      if (kind === 'speech') body = { ...body, voice: requestVoice(body, cfg) };
       const pid = profileId || account.profileId;
       if (!pid) throw Error('缺少 AI Studio 网页会话，请先点击「网页登录」');
       const apiKey = await resolveApiKey(ctx, pid);
@@ -969,4 +1041,59 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
       };
     },
   });
+
+  // 账号目录和 endpoint 都读取当前设置，避免已经缓存的路由跨计费通道执行。
+  function channelContext(ctx, channel) {
+    if (!channel || channel === 'auto') return ctx;
+    const store = ctx.store;
+    return {
+      ...ctx,
+      store: { ...store, read: key => {
+        const value = store.read(key);
+        return key === ACCOUNT_KEY
+          ? (value || []).filter(account => developerAccount(account) === (channel === 'api-key'))
+          : value;
+      } },
+    };
+  }
+
+  return {
+    ...base,
+    async models(ctx, args = {}) {
+      const { defaultChannel = 'auto' } = studioConfig(ctx);
+      const models = (await base.models(channelContext(ctx, defaultChannel), args)).map(model =>
+        model.category === 'text' && /tts|speech/i.test(model.id) ? { ...model, category: 'speech' } : model);
+      if (defaultChannel !== 'auto' || args.accountId) return models;
+      const accounts = ctx.store?.read?.(ACCOUNT_KEY) || [];
+      const webIds = new Set(accounts.filter(account => !developerAccount(account)).map(account => account.id));
+      return models.map(model => {
+        const accountIds = model.accountIds?.filter(id => webIds.has(id));
+        if (!accountIds?.length) return model;
+        const { quotaState } = model.accountOptions.find(option => option.accountId === accountIds[0]) || model;
+        return { ...model, accountIds, accountId: accountIds[0], quotaState, eligibleAccountCount: accountIds.length,
+          accountOptions: model.accountOptions.filter(option => webIds.has(option.accountId)) };
+      });
+    },
+    endpoint(ctx, args) {
+      const endpoint = base.endpoint(channelContext(ctx, studioConfig(ctx).defaultChannel), args);
+      // 官方端点通过插件执行，生成前才能补入音色。
+      return endpoint.mode === 'api-key' && endpoint.baseUrl === DEFAULT_API_URL
+        ? { ...endpoint, mode: 'stdio' }
+        : endpoint;
+    },
+    async execute(ctx, req) {
+      const cfg = studioConfig(ctx);
+      const scoped = channelContext(ctx, cfg.defaultChannel);
+      const args = { accountId: req.accountId };
+      const endpoint = base.endpoint?.(scoped, args);
+      const result = await base.execute(scoped, req);
+      if (!result?.delegateHttp || endpoint?.baseUrl !== DEFAULT_API_URL) return result;
+      const current = base.endpoint(channelContext(ctx, studioConfig(ctx).defaultChannel), args);
+      if (current.mode !== 'api-key' || current.accountId !== endpoint.accountId ||
+          current.baseUrl !== endpoint.baseUrl || current.apiKey !== endpoint.apiKey) {
+        return { status: 409, body: { error: 'AI Studio 开发者账号已变化，请重新提交' } };
+      }
+      return executeDeveloper(ctx, req, endpoint, cfg);
+    },
+  };
 };

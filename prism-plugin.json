@@ -1,6 +1,6 @@
 {
   "id": "aistudio",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "protocolVersion": 1,
   "name": "AI Studio",
   "family": "Google",
@@ -26,7 +26,10 @@
       "aistudio.google.com",
       "*.googleapis.com",
       "accounts.google.com",
-      "one.google.com"
+      "one.google.com",
+      "alkalimakersuite-pa.clients6.google.com",
+      "waa-pa.clients6.google.com",
+      "www.google.com"
     ],
     "cli": [
       "chrome"
@@ -34,5 +37,35 @@
     "browser": true,
     "filesystem": "plugin-data"
   },
+  "configSchema": [
+    {
+      "key": "defaultChannel",
+      "label": "默认生成通道",
+      "description": "选择生成请求允许使用的账号通道。",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        {
+          "value": "auto",
+          "label": "优先订阅"
+        },
+        {
+          "value": "subscription",
+          "label": "仅网页订阅"
+        },
+        {
+          "value": "api-key",
+          "label": "仅开发者 API Key"
+        }
+      ]
+    },
+    {
+      "key": "defaultVoice",
+      "label": "默认音色",
+      "description": "语音合成请求未指定音色时使用。",
+      "type": "string",
+      "default": "Kore"
+    }
+  ],
   "entry": "index.mjs"
 }
