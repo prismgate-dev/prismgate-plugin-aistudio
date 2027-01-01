@@ -192,8 +192,35 @@ function sniffBase64MediaMime(b64) {
   return '';
 }
 
+function rateLimited() {
+  return {
+    status: 429, retryable: true, cooldownScope: 'model', retryAfterMs: 180000,
+    body: { code: 'RATE_LIMITED', retryable: true, error: 'AI Studio 当前账号触发限流或配额受限，将自动切换其他可用账号' },
+  };
+}
+
+export function studioRejection(status, detail) {
+  if (/"(?:job_?id|task_?id|operation_?id|remote)"\s*:\s*"[^"]+"|"retryable"\s*:\s*false/i.test(detail)) return null;
+  if (/billing|insufficient_quota|quota_exhausted/i.test(detail)) return null;
+  if (status === 429 || /RESOURCE_EXHAUSTED|RATE[ _-]?LIMIT|QUOTA_EXCEEDED/i.test(detail)) return rateLimited();
+  if (status === 403 || /PERMISSION_DENIED/i.test(detail)) {
+    return {
+      status: 403, retryable: true, cooldownScope: 'model', retryAfterMs: 300000,
+      body: {
+        code: 'ACCOUNT_MODEL_UNAUTHORIZED', retryable: true,
+        error: 'AI Studio 当前账号无权访问该模型，将自动切换其他可用账号',
+      },
+    };
+  }
+  return null;
+}
+
 export function decodeStudio(raw, kind) {
   const parsed = JSON.parse(raw.replace(/^\)\]\}'\s*/, ''));
+  if (parsed?.error && !parsed.candidates && !parsed.name) {
+    const rejection = studioRejection(parsed.error.code, JSON.stringify(parsed.error));
+    if (rejection) return rejection;
+  }
   const images = [], audio = [], videos = [];
   let text = '', format = '', seenTextPart = false, streamError = '';
   function accept(part) {
@@ -246,6 +273,10 @@ export function decodeStudio(raw, kind) {
       }
     };
     walk(parsed?.[0]);
+  }
+  if (streamError && !parsed[0]?.length && !seenTextPart && !images.length && !videos.length && !audio.length) {
+    const rejection = studioRejection(parsed[1][0], streamError);
+    if (rejection) return rejection;
   }
   if (kind === 'video') {
     if (!videos.length) throw Error(streamError || '没有返回生成视频');
@@ -720,7 +751,10 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
           status: 502,
           body: { error: 'AI Studio 本地 WAA Sidecar 调用失败: ' + (err?.message || String(err)) },
         }));
-        if (sidecarRes) return sidecarRes;
+        if (sidecarRes) {
+          if (sidecarRes.status < 400 || sidecarRes.body?.retryable === false || sidecarRes.body?.id) return sidecarRes;
+          return studioRejection(sidecarRes.status, JSON.stringify(sidecarRes.body)) || sidecarRes;
+        }
       }
 
       const normalizedModel = String(model || '').replace(/^models\//, '').toLowerCase();
@@ -782,7 +816,9 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
           }));
       if (chromeResp) {
         if (!chromeResp.ok) {
-          const detail = String(chromeResp.text?.() || '').replace(/\s+/g, ' ').slice(0, 400);
+          const detail = String(chromeResp.text?.() || '').replace(/\s+/g, ' ');
+          const rejection = !chromeResp.loginRequired && studioRejection(chromeResp.status, detail);
+          if (rejection) return rejection;
           const proofNote = chromeResp.proofError ? ` [${chromeResp.proofError}]` : '';
           return {
             status: chromeResp.status,
@@ -790,7 +826,7 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
               ? { markSessionFailure: chromeResp.verification ? 'verification' : 'expired' }
               : {}),
             body: {
-              error: `AI Studio 订阅通道（内置 Chrome CDP）返回 HTTP ${chromeResp.status}${proofNote}${detail ? ' ' + detail : ''}`,
+              error: `AI Studio 订阅通道（内置 Chrome CDP）返回 HTTP ${chromeResp.status}${proofNote}${detail ? ' ' + detail.slice(0, 400) : ''}`,
             },
           };
         }
@@ -888,7 +924,9 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
         }
       }
       if (!resp.ok) {
-        const detail = String(resp.text?.() || '').replace(/\s+/g, ' ').slice(0, 400);
+        const detail = String(resp.text?.() || '').replace(/\s+/g, ' ');
+        const rejection = studioRejection(resp.status, detail);
+        if (rejection) return rejection;
         const proofNote = resp.proofError ? ` [WAA: ${resp.proofError}]` : resp.proofAttached ? ' [已附带 WAA proof]' : '';
         const hint = resp.status === 403
           ? '上游 MakerSuite BotGuard 拦截了当前无头环境；如需继续消耗订阅额度，请在插件内配置本机 WAA Sidecar（AISTUDIO_WAA_URL），未自动切到按量付费 API Key'
@@ -896,7 +934,7 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
         return {
           status: resp.status,
           body: {
-            error: `AI Studio 订阅通道返回 HTTP ${resp.status}（${hint}）${proofNote}${detail ? ' ' + detail : ''}`,
+            error: `AI Studio 订阅通道返回 HTTP ${resp.status}（${hint}）${proofNote}${detail ? ' ' + detail.slice(0, 400) : ''}`,
           },
         };
       }
