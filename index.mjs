@@ -24,9 +24,24 @@ const DEVELOPER_PATHS = {
   video: 'videos', audio: 'audio/tasks', transcribe: 'audio/transcriptions',
 };
 
-function studioConfig(ctx) {
-  return ctx.store?.read?.('plugin-config/aistudio') || {};
+function asConfig(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
+
+function studioConfig(ctx) {
+  return asConfig(ctx.config?.get?.())
+    || asConfig(ctx.store?.read?.('plugin-config/aistudio'))
+    || asConfig(ctx.store?.read?.('ext-config/aistudio'))
+    || {};
+}
+
+const GOOGLE_ACCOUNT_PROMPT = {
+  title: '添加 Google 账号',
+  identifierLabel: 'Google 邮箱',
+  identifierPlaceholder: 'example@gmail.com',
+  syncLabel: '已登录，同步到 {name}',
+};
+const IDENTITY_MISSING_HINT = '未识别当前邮箱，请打开产品网页确认账号后刷新';
 
 function developerAccount(account) {
   return account.mode === 'api-key' || Boolean(account.apiKey);
@@ -1043,22 +1058,56 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
   });
 
   // 账号目录和 endpoint 都读取当前设置，避免已经缓存的路由跨计费通道执行。
+  // 读通道时只暴露当前通道账号；写回时按通道合并，绝不覆盖另一通道账号。
   function channelContext(ctx, channel) {
     if (!channel || channel === 'auto') return ctx;
     const store = ctx.store;
+    const inChannel = account => developerAccount(account) === (channel === 'api-key');
     return {
       ...ctx,
-      store: { ...store, read: key => {
-        const value = store.read(key);
-        return key === ACCOUNT_KEY
-          ? (value || []).filter(account => developerAccount(account) === (channel === 'api-key'))
-          : value;
-      } },
+      store: {
+        ...store,
+        read(key) {
+          const value = store.read(key);
+          return key === ACCOUNT_KEY ? (value || []).filter(inChannel) : value;
+        },
+        save(key, value) {
+          if (key !== ACCOUNT_KEY) return store.save(key, value);
+          const stored = store.read(ACCOUNT_KEY);
+          const current = Array.isArray(stored) ? stored : [];
+          const incoming = Array.isArray(value) ? value.filter(inChannel) : [];
+          const incomingById = new Map(incoming.filter(account => account?.id).map(account => [account.id, account]));
+          const merged = [];
+          const seen = new Set();
+          for (const account of current) {
+            if (!inChannel(account)) {
+              merged.push(account);
+              continue;
+            }
+            if (account?.id && incomingById.has(account.id)) {
+              merged.push(incomingById.get(account.id));
+              seen.add(account.id);
+            }
+          }
+          for (const account of incoming) {
+            if (account?.id && !seen.has(account.id)) merged.push(account);
+          }
+          return store.save(ACCOUNT_KEY, merged);
+        },
+      },
     };
   }
 
   return {
     ...base,
+    async status(ctx) {
+      const result = typeof base.status === 'function' ? await base.status(ctx) : { id: 'aistudio' };
+      return {
+        ...result,
+        accountPrompt: GOOGLE_ACCOUNT_PROMPT,
+        identityMissingHint: IDENTITY_MISSING_HINT,
+      };
+    },
     async models(ctx, args = {}) {
       const { defaultChannel = 'auto' } = studioConfig(ctx);
       const models = (await base.models(channelContext(ctx, defaultChannel), args)).map(model =>

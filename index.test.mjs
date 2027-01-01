@@ -83,6 +83,72 @@ test('网页订阅请求使用 Kore、自定义音色和显式请求音色', asy
   assert.equal(blocked.status, 403);
 });
 
+test('配置读取优先 ctx.config.get，并兼容旧 store', async () => {
+  const accounts = [{ id: 'key', mode: 'api-key' }, { id: 'web', mode: 'web' }];
+  const provider = plugin({ webProvider: () => ({
+    async models(ctx) {
+      const accountIds = ctx.store.read('ext-accounts/aistudio').map(account => account.id);
+      return [{ id: 'tts', accountId: accountIds[0], accountIds,
+        accountOptions: accountIds.map(accountId => ({ accountId, quotaState: 'ok' })) }];
+    },
+    endpoint(ctx, { accountId }) {
+      const account = ctx.store.read('ext-accounts/aistudio').find(row => row.id === accountId);
+      if (!account) throw Error('没有可用账号');
+      return { mode: account.mode, accountId, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' };
+    },
+  }) });
+  const ctx = {
+    config: { get: () => ({ defaultChannel: 'api-key' }) },
+    store: { read: key => key === 'plugin-config/aistudio' ? { defaultChannel: 'subscription' } : accounts },
+  };
+  assert.deepEqual((await provider.models(ctx))[0].accountIds, ['key']);
+});
+
+test('运行时声明 Google 登录引导与邮箱未识别提示', async () => {
+  const provider = plugin({ webProvider: () => ({
+    async status() { return { id: 'aistudio', running: false }; },
+  }) });
+  const status = await provider.status({});
+  assert.equal(status.accountPrompt.title, '添加 Google 账号');
+  assert.equal(status.accountPrompt.identifierLabel, 'Google 邮箱');
+  assert.match(status.identityMissingHint, /邮箱/);
+});
+
+test('双通道并发发现模型不互相覆盖账号', async () => {
+  const data = {
+    'ext-accounts/aistudio': [
+      { id: 'web-1', mode: 'web', profileId: 'p-web' },
+      { id: 'key-1', mode: 'api-key', apiKey: 'mock-key' },
+    ],
+  };
+  const store = {
+    read: key => (data[key] === undefined ? undefined : structuredClone(data[key])),
+    save: (key, value) => { data[key] = structuredClone(value); },
+  };
+  const provider = plugin({ webProvider: () => ({
+    async models(ctx) {
+      const visible = ctx.store.read('ext-accounts/aistudio') || [];
+      await new Promise(resolve => setImmediate(resolve));
+      ctx.store.save('ext-accounts/aistudio', visible.map(account => ({
+        ...account, cachedModels: [{ id: 'discovered-' + account.id }],
+      })));
+      return visible.map(account => ({
+        id: 'model-' + account.id, accountIds: [account.id],
+        accountOptions: [{ accountId: account.id, quotaState: 'ok' }],
+      }));
+    },
+    endpoint() { throw Error('unused'); },
+  }) });
+  await Promise.all([
+    provider.models({ store, config: { get: () => ({ defaultChannel: 'subscription' }) } }),
+    provider.models({ store, config: { get: () => ({ defaultChannel: 'api-key' }) } }),
+  ]);
+  const saved = store.read('ext-accounts/aistudio');
+  assert.deepEqual(saved.map(account => account.id).sort(), ['key-1', 'web-1']);
+  assert.equal(saved.find(account => account.id === 'web-1').mode, 'web');
+  assert.equal(saved.find(account => account.id === 'key-1').mode, 'api-key');
+});
+
 test('官方开发者 API 语音请求携带配置音色，显式音色优先', async t => {
   let voiceName;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
