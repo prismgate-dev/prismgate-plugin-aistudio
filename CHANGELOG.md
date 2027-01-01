@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.1.1
+
+- 清单声明 `mediaHosts`、`accountPrompt` 与 `identityMissingHint`，供宿主鉴权预览与 Google 登录引导使用。
+
 ## 1.1.0
 
 - 双通道账号写回改为按通道合并，订阅通道与开发者 API Key 并发发现模型时互不覆盖。
