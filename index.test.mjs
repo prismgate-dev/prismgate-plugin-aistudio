@@ -1,3 +1,6 @@
+import { runInNewContext } from 'node:vm';
+import { createHash } from 'node:crypto';
+import { buildSapisidAuth } from './google-web.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -63,7 +66,7 @@ test('生成通道限制候选账号，自动模式优先网页订阅', async ()
 });
 
 test('网页订阅请求使用 Kore、自定义音色和显式请求音色', async () => {
-  const provider = plugin({ webProvider: options => options, buildSapisidAuth: () => '' });
+  const provider = plugin({ webProvider: options => options });
   const request = { kind: 'speech', model: 'gemini-3.1-flash-tts-preview', account: { profileId: 'test' } };
   for (const [cfg, voice, expected] of [[{}, undefined, 'Kore'], [{ defaultVoice: 'Puck' }, undefined, 'Puck'],
     [{ defaultChannel: 'subscription', defaultVoice: 'Puck' }, 'Aoede', 'Aoede']]) {
@@ -172,4 +175,39 @@ test('官方开发者 API 语音请求携带配置音色，显式音色优先', 
     assert.equal(output.content_type, 'audio/wav');
     assert.equal(voiceName, expected);
   }
+});
+
+test('页面身份回调可独立运行，仅返回同源且唯一的账号', () => {
+  const { pageIdentity } = plugin({ webProvider: options => options });
+  assert.equal(typeof pageIdentity, 'function');
+  const origin = 'https://example.invalid';
+  const page = {
+    location: { origin },
+    window: { WIZ_global_data: { oPEP7c: 'Alice@example.invalid' } },
+    document: { querySelectorAll: () => [] }
+  };
+  const identify = runInNewContext('(' + pageIdentity.toString() + ')', page);
+  assert.equal(identify('https://other.invalid', true), null);
+  assert.equal(identify(origin, () => null, false), 'al•••ce@example.invalid');
+  assert.equal(identify(origin, () => null, true), 'alice@example.invalid');
+  assert.equal(identify(origin, false), 'al•••ce@example.invalid');
+  assert.equal(identify(origin, true), 'alice@example.invalid');
+  page.document.querySelectorAll = () => [{
+    getClientRects: () => [{}], closest: () => null,
+    getAttribute: () => 'other@example.invalid'
+  }];
+  assert.equal(identify(origin, true), null);
+});
+
+test('本地签名支持第三方 Cookie 回退和同名覆盖', () => {
+  const origin = 'https://example.invalid';
+  assert.equal(buildSapisidAuth([], origin), '');
+  const auth = buildSapisidAuth([
+    { name: '__Secure-3PAPISID', value: 'old' },
+    { name: '__Secure-3PAPISID', value: 'mock3' },
+    { name: '__Secure-1PAPISID', value: 'mock1' }
+  ], origin);
+  const [, ts] = /^SAPISIDHASH (\d+)_/.exec(auth);
+  const sign = value => ts + '_' + createHash('sha1').update([ts, value, origin].join(' ')).digest('hex');
+  assert.equal(auth, ['SAPISIDHASH', sign('mock3'), 'SAPISID1PHASH', sign('mock1'), 'SAPISID3PHASH', sign('mock3')].join(' '));
 });

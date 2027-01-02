@@ -1,3 +1,4 @@
+import { buildSapisidAuth, currentGoogleIdentity } from './google-web.mjs';
 import { resolveWaaSidecarConfig, forwardToWaaSidecar } from './waa-bridge.mjs';
 import {
   executeViaChromeCdp,
@@ -656,7 +657,7 @@ function buildStudioWaaGenerateScript({ rpcUrl, headers, payload, prompt, apiKey
   })()`;
 }
 
-async function catalog(buildSapisidAuth, buildCookieHeader, ctx, account, method, params, apiKey, extraHeaders = {}) {
+async function catalog(buildCookieHeader, ctx, account, method, params, apiKey, extraHeaders = {}) {
   const auth = buildSapisidAuth(account.session?.cookies || [], 'https://aistudio.google.com');
   const url = `${RPC_BASE}/${method}`;
   const headers = {
@@ -719,7 +720,7 @@ async function catalog(buildSapisidAuth, buildCookieHeader, ctx, account, method
   return { ok: r?.status >= 200 && r?.status < 300, status: r?.status || 502, text: () => String(r?.text || '') };
 }
 
-export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
+export default ({ webProvider, buildCookieHeader }) => {
   const homeMetaCache = new Map();
 
   async function resolveHomeMeta(ctx, profileId, account, force = false) {
@@ -757,7 +758,7 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
 
   const base = webProvider({
     id: 'aistudio',
-    googleIdentity: true,
+    pageIdentity: currentGoogleIdentity,
     externalBrowserAuth: true,
     webUrl: WEB_URL,
     loginReady: page => !/\/(?:signin|login|auth|oauth|onboarding)(?:\/|$)/i.test(page.pathname),
@@ -799,11 +800,11 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
     async readCatalog(ctx, account) {
       const apiKey = await resolveApiKey(ctx, account.profileId, false, account);
       const query = async (name, params) => {
-        let res = await catalog(buildSapisidAuth, buildCookieHeader, ctx, account, name, params, apiKey);
+        let res = await catalog(buildCookieHeader, ctx, account, name, params, apiKey);
         if (res.status === 403 && apiKey) {
           const freshKey = await resolveApiKey(ctx, account.profileId, true, account);
           if (freshKey && freshKey !== apiKey) {
-            res = await catalog(buildSapisidAuth, buildCookieHeader, ctx, account, name, params, freshKey);
+            res = await catalog(buildCookieHeader, ctx, account, name, params, freshKey);
           }
         }
         if (res.ok) return JSON.parse(res.text().replace(/^\)\]\}'\s*/, ''));
@@ -948,7 +949,7 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
 
       const rpcAccount = { ...account, profileId: pid };
       const extraHeaders = { 'x-aistudio-visit-id': newVisitId() };
-      const logRes = await catalog(buildSapisidAuth, buildCookieHeader, ctx, rpcAccount, 'GetLoggingContext', [], apiKey, extraHeaders).catch(() => null);
+      const logRes = await catalog(buildCookieHeader, ctx, rpcAccount, 'GetLoggingContext', [], apiKey, extraHeaders).catch(() => null);
       if (logRes?.ok) {
         try {
           const parsedLog = JSON.parse(String(logRes.text?.() || '').replace(/^\)\]\}'\s*/, ''));
@@ -956,7 +957,7 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
           if (ext) extraHeaders['x-goog-ext-519733851-bin'] = ext;
         } catch {}
       }
-      const tierRes = await catalog(buildSapisidAuth, buildCookieHeader, ctx, rpcAccount, 'GetAiStudioBenefitTier', [], apiKey, extraHeaders).catch(() => null);
+      const tierRes = await catalog(buildCookieHeader, ctx, rpcAccount, 'GetAiStudioBenefitTier', [], apiKey, extraHeaders).catch(() => null);
       if (tierRes?.ok) {
         try {
           const t = JSON.parse(String(tierRes.text?.() || '').replace(/^\)\]\}'\s*/, ''));
@@ -1002,11 +1003,11 @@ export default ({ webProvider, buildSapisidAuth, buildCookieHeader }) => {
           resp = await sendWithWaa(freshKey, true);
         }
       } else {
-        resp = await catalog(buildSapisidAuth, buildCookieHeader, ctx, rpcAccount, 'GenerateContent', payload, apiKey, extraHeaders);
+        resp = await catalog(buildCookieHeader, ctx, rpcAccount, 'GenerateContent', payload, apiKey, extraHeaders);
         if (resp.status === 403 && apiKey) {
           const freshKey = await resolveApiKey(ctx, pid, true, account);
           if (freshKey && freshKey !== apiKey) {
-            resp = await catalog(buildSapisidAuth, buildCookieHeader, ctx, rpcAccount, 'GenerateContent', payload, freshKey, extraHeaders);
+            resp = await catalog(buildCookieHeader, ctx, rpcAccount, 'GenerateContent', payload, freshKey, extraHeaders);
           }
         }
       }
